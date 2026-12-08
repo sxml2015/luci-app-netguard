@@ -1,0 +1,47 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=15
+USE_PROCD=1
+
+PROG="/usr/sbin/netguard-ctl"
+
+start_service() {
+	local enabled
+	enabled="$(uci -q get netguard.global.enabled 2>/dev/null)"
+	[ -n "$enabled" ] || enabled="1"
+
+	if [ "$enabled" != "1" ]; then
+		"$PROG" cleanup >/dev/null 2>&1 || true
+		return 0
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG" daemon
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	"$PROG" cleanup >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	local enabled
+	enabled="$(uci -q get netguard.global.enabled 2>/dev/null)"
+	[ -n "$enabled" ] || enabled="1"
+
+	if [ "$enabled" != "1" ]; then
+		stop
+		return 0
+	fi
+
+	"$PROG" sync >/dev/null 2>&1 || true
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "netguard"
+}

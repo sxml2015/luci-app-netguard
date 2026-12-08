@@ -1,0 +1,3 @@
+config global 'global'
+	option enabled '1'
+	option block_proxy '0'

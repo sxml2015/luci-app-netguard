@@ -1,0 +1,16 @@
+#!/bin/sh
+
+chmod 0755 \
+	/etc/init.d/netguard \
+	/etc/hotplug.d/firewall/90-netguard \
+	/usr/libexec/rpcd/luci.netguard \
+	/usr/sbin/netguard-ctl 2>/dev/null || true
+
+/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+/etc/init.d/netguard enable >/dev/null 2>&1 || true
+/etc/init.d/netguard start >/dev/null 2>&1 || true
+
+rm -f /tmp/luci-indexcache.* 2>/dev/null || true
+rm -rf /tmp/luci-modulecache 2>/dev/null || true
+
+exit 0

@@ -1,0 +1,26 @@
+{
+	"luci-app-netguard": {
+		"description": "Grant access to NetGuard device monitor and scheduled internet control",
+		"read": {
+			"ubus": {
+				"luci.netguard": [
+					"get_status"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.netguard": [
+					"set_global",
+					"set_device",
+					"save_rule",
+					"batch_rule",
+					"delete_rule",
+					"toggle_rule",
+					"reset_traffic",
+					"apply_now"
+				]
+			}
+		}
+	}
+}

@@ -1,0 +1,13 @@
+{
+	"admin/network/netguard": {
+		"title": "上网时间控制",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "netguard/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-netguard" ]
+		}
+	}
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+
+[ -x /usr/sbin/netguard-ctl ] || exit 0
+
+enabled="$(uci -q get netguard.global.enabled 2>/dev/null)"
+[ -n "$enabled" ] || enabled="1"
+
+if [ "$enabled" = "1" ]; then
+	/usr/sbin/netguard-ctl sync >/dev/null 2>&1 &
+fi
