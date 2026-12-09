@@ -13,21 +13,35 @@ var callGetStatus = rpc.declare({
 var callSetGlobal = rpc.declare({
 	object: 'luci.netguard',
 	method: 'set_global',
-	params: ['enabled', 'block_proxy'],
+	params: ['enabled', 'block_proxy', 'boot_delay', 'sync_interval', 'only_online', 'web_refresh', 'apply'],
+	expect: {}
+});
+
+var callAddDevice = rpc.declare({
+	object: 'luci.netguard',
+	method: 'add_device',
+	params: ['name', 'mac', 'ip'],
+	expect: {}
+});
+
+var callDeleteDevice = rpc.declare({
+	object: 'luci.netguard',
+	method: 'delete_device',
+	params: ['key'],
 	expect: {}
 });
 
 var callSetDevice = rpc.declare({
 	object: 'luci.netguard',
 	method: 'set_device',
-	params: ['mac', 'name', 'override'],
+	params: ['key', 'name', 'override'],
 	expect: {}
 });
 
 var callSaveRule = rpc.declare({
 	object: 'luci.netguard',
 	method: 'save_rule',
-	params: ['id', 'mac', 'enabled', 'mode', 'days', 'start', 'stop', 'note', 'hostname'],
+	params: ['id', 'key', 'enabled', 'mode', 'days', 'start', 'stop', 'note', 'hostname'],
 	expect: {}
 });
 
@@ -56,12 +70,6 @@ var callResetTraffic = rpc.declare({
 	object: 'luci.netguard',
 	method: 'reset_traffic',
 	params: ['mac'],
-	expect: {}
-});
-
-var callApplyNow = rpc.declare({
-	object: 'luci.netguard',
-	method: 'apply_now',
 	expect: {}
 });
 
@@ -142,11 +150,19 @@ function checkRpcResult(res, errMsg) {
 	return true;
 }
 
-return view.extend({
-	handleSaveApply: null,
-	handleSave: null,
-	handleReset: null,
+function extractForm(data) {
+	var d = data || {};
+	return {
+		enabled: d.enabled !== false,
+		block_proxy: d.block_proxy === true,
+		boot_delay: String(d.boot_delay !== undefined ? d.boot_delay : 60),
+		sync_interval: String(d.sync_interval !== undefined ? d.sync_interval : 3600),
+		only_online: d.only_online !== false,
+		web_refresh: String(d.web_refresh !== undefined ? d.web_refresh : 0)
+	};
+}
 
+return view.extend({
 	load: function() {
 		return callGetStatus().catch(function(err) {
 			return { error: String(err && err.message ? err.message : err) };
@@ -157,12 +173,14 @@ return view.extend({
 		var self = this;
 		this.state = {
 			data: initialData || {},
-			onlyOnline: true,
-			autoRefresh: true,
+			form: extractForm(initialData),
+			dirty: false,
 			search: '',
-			selectedMacs: {},
+			selectedKeys: {},
 			modalOpen: false
 		};
+		this.pollFn = null;
+		this.pollActiveInterval = 0;
 
 		var root = E('div', { 'class': 'ng-wrap' }, [
 			this.renderStyles(),
@@ -174,14 +192,67 @@ return view.extend({
 
 		this.rootEl = root;
 		this.refreshUI();
-
-		poll.add(function() {
-			if (!self.state.autoRefresh || self.state.modalOpen)
-				return Promise.resolve();
-			return self.reloadData(true);
-		}, 5);
+		this.updatePollTimer(Number(this.state.form.web_refresh) || 0);
 
 		return root;
+	},
+
+	updatePollTimer: function(sec) {
+		var self = this;
+		var target = Number(sec) || 0;
+		if (target === this.pollActiveInterval)
+			return;
+		if (this.pollFn) {
+			try { poll.remove(this.pollFn); } catch (e) {}
+			this.pollFn = null;
+		}
+		this.pollActiveInterval = 0;
+		if (target > 0) {
+			this.pollFn = function() {
+				if (self.state.modalOpen)
+					return Promise.resolve();
+				return self.reloadData(true);
+			};
+			poll.add(this.pollFn, target);
+			this.pollActiveInterval = target;
+		}
+	},
+
+	saveGlobalSettings: function(doApply) {
+		var self = this;
+		var f = this.state.form;
+		return callSetGlobal(
+			Boolean(f.enabled),
+			Boolean(f.block_proxy),
+			String(f.boot_delay),
+			String(f.sync_interval),
+			Boolean(f.only_online),
+			String(f.web_refresh),
+			Boolean(doApply)
+		).then(function(res) {
+			if (!checkRpcResult(res, '保存配置失败'))
+				return;
+			self.state.dirty = false;
+			self.updatePollTimer(Number(f.web_refresh) || 0);
+			showToast(doApply ? '配置已保存并应用（/etc/config/netguard）' : '配置已保存到 /etc/config/netguard');
+			return self.reloadData(true);
+		});
+	},
+
+	handleSaveApply: function() {
+		return this.saveGlobalSettings(true);
+	},
+
+	handleSave: function() {
+		return this.saveGlobalSettings(false);
+	},
+
+	handleReset: function() {
+		this.state.form = extractForm(this.state.data);
+		this.state.dirty = false;
+		this.updatePollTimer(Number(this.state.form.web_refresh) || 0);
+		this.refreshUI();
+		showToast('已重置为已保存的配置');
 	},
 
 	renderStyles: function() {
@@ -192,7 +263,8 @@ return view.extend({
 			'.ng-stats-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between; margin-bottom: 10px; }',
 			'.ng-pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }',
 			'.ng-pill { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: rgba(128,128,128,0.12); font-size: 12px; }',
-			'.ng-switches { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding-top: 8px; border-top: 1px dashed rgba(128,128,128,0.22); }',
+			'.ng-pill-dirty { background: rgba(245,158,11,0.2); color: #b45309; font-weight: 500; }',
+			'.ng-switches { display: flex; flex-wrap: wrap; gap: 14px 20px; align-items: center; padding-top: 8px; border-top: 1px dashed rgba(128,128,128,0.22); }',
 			'.ng-switch-item { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 500; }',
 			'.ng-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }',
 			'.ng-toolbar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }',
@@ -212,6 +284,7 @@ return view.extend({
 			'.ng-badge-warn { background: rgba(245,158,11,0.18); color: #b45309; }',
 			'.ng-badge-info { background: rgba(59,130,246,0.16); color: #1d4ed8; }',
 			'.ng-badge-muted { background: rgba(128,128,128,0.18); }',
+			'.ng-tag-manual { display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 3px; font-size: 11px; background: rgba(59,130,246,0.14); color: #1d4ed8; }',
 			'.ng-select-sm { font-size: 12px; padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(128,128,128,0.3); background: transparent; cursor: pointer; }',
 			'.ng-ops { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }',
 			'.ng-btn-xs { padding: 3px 8px; font-size: 12px; line-height: 1.4; }',
@@ -228,6 +301,10 @@ return view.extend({
 		return callGetStatus().then(function(data) {
 			if (data && data.devices) {
 				self.state.data = data;
+				if (!self.state.dirty) {
+					self.state.form = extractForm(data);
+					self.updatePollTimer(Number(self.state.form.web_refresh) || 0);
+				}
 				self.refreshUI();
 			}
 		}).catch(function(err) {
@@ -246,6 +323,7 @@ return view.extend({
 		var self = this;
 		var box = this.rootEl.querySelector('#ng-summary');
 		var d = this.state.data || {};
+		var f = this.state.form;
 		if (d.error) {
 			box.innerHTML = '';
 			box.appendChild(E('div', { 'class': 'ng-badge ng-badge-danger' }, '后端连接异常: ' + d.error));
@@ -255,58 +333,70 @@ return view.extend({
 		var dowName = WEEKDAY_NAMES[Number(d.now_dow)] || '';
 		var enabledCb = E('input', {
 			type: 'checkbox',
-			checked: d.enabled !== false ? 'checked' : null
+			checked: f.enabled ? 'checked' : null
 		});
 		enabledCb.addEventListener('change', function() {
-			callSetGlobal(enabledCb.checked, Boolean(d.block_proxy)).then(function(res) {
-				if (checkRpcResult(res)) {
-					showToast(enabledCb.checked ? '已启用定时控制服务' : '已停用定时控制并清理拦截规则');
-					self.reloadData(false);
-				}
-			});
+			f.enabled = enabledCb.checked;
+			self.state.dirty = true;
+			self.renderSummary();
 		});
 
 		var proxyCb = E('input', {
 			type: 'checkbox',
-			checked: d.block_proxy === true ? 'checked' : null
+			checked: f.block_proxy ? 'checked' : null
 		});
 		proxyCb.addEventListener('change', function() {
-			callSetGlobal(d.enabled !== false, proxyCb.checked).then(function(res) {
-				if (checkRpcResult(res)) {
-					showToast(proxyCb.checked ? '已开启 Redirect 透明代理拦截' : '已关闭 Redirect 透明代理拦截');
-					self.reloadData(false);
-				}
-			});
+			f.block_proxy = proxyCb.checked;
+			self.state.dirty = true;
+			self.renderSummary();
 		});
+
+		var bootDelaySel = E('select', { 'class': 'cbi-input-select', 'style': 'width:auto;' }, [
+			E('option', { value: '0', selected: f.boot_delay === '0' ? 'selected' : null }, '不延迟 (0秒)'),
+			E('option', { value: '30', selected: f.boot_delay === '30' ? 'selected' : null }, '30 秒'),
+			E('option', { value: '60', selected: f.boot_delay === '60' ? 'selected' : null }, '60 秒 (默认)'),
+			E('option', { value: '120', selected: f.boot_delay === '120' ? 'selected' : null }, '120 秒'),
+			E('option', { value: '180', selected: f.boot_delay === '180' ? 'selected' : null }, '180 秒')
+		]);
+		bootDelaySel.addEventListener('change', function() {
+			f.boot_delay = bootDelaySel.value;
+			self.state.dirty = true;
+			self.renderSummary();
+		});
+
+		var syncIntSel = E('select', { 'class': 'cbi-input-select', 'style': 'width:auto;' }, [
+			E('option', { value: '1800', selected: f.sync_interval === '1800' ? 'selected' : null }, '30 分钟'),
+			E('option', { value: '3600', selected: f.sync_interval === '3600' ? 'selected' : null }, '60 分钟 (默认)'),
+			E('option', { value: '10800', selected: f.sync_interval === '10800' ? 'selected' : null }, '3 小时'),
+			E('option', { value: '21600', selected: f.sync_interval === '21600' ? 'selected' : null }, '6 小时')
+		]);
+		syncIntSel.addEventListener('change', function() {
+			f.sync_interval = syncIntSel.value;
+			self.state.dirty = true;
+			self.renderSummary();
+		});
+
+		var pills = [
+			E('span', { 'class': 'ng-pill' }, '路由时间: ' + (d.now_text || '--') + ' ' + dowName),
+			E('span', { 'class': 'ng-pill' }, '防火墙: ' + (d.fw_mode || 'fw3 (iptables)')),
+			E('span', { 'class': 'ng-pill' }, 'LAN: ' + (d.lan_dev || 'br-lan') + (d.lan_cidr ? ' (' + d.lan_cidr + ')' : '')),
+			E('span', { 'class': 'ng-pill' }, '在线设备: ' + String(d.online_count || 0)),
+			E('span', { 'class': 'ng-pill' }, '当前断网: ' + String(d.blocked_count || 0))
+		];
+		if (this.state.dirty) {
+			pills.push(E('span', { 'class': 'ng-pill ng-pill-dirty' }, '设置已修改，请点页面底部「保存并应用」'));
+		}
 
 		box.innerHTML = '';
 		box.appendChild(E('div', { 'class': 'ng-stats-row' }, [
-			E('div', { 'class': 'ng-pills' }, [
-				E('span', { 'class': 'ng-pill' }, '路由时间: ' + (d.now_text || '--') + ' ' + dowName),
-				E('span', { 'class': 'ng-pill' }, '防火墙: ' + (d.fw_mode || 'fw3 (iptables)')),
-				E('span', { 'class': 'ng-pill' }, 'LAN: ' + (d.lan_dev || 'br-lan') + (d.lan_cidr ? ' (' + d.lan_cidr + ')' : '')),
-				E('span', { 'class': 'ng-pill' }, '在线设备: ' + String(d.online_count || 0)),
-				E('span', { 'class': 'ng-pill' }, '当前断网: ' + String(d.blocked_count || 0))
-			]),
-			E('div', {}, [
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-apply ng-btn-xs',
-					'click': function() {
-						callApplyNow().then(function(res) {
-							if (checkRpcResult(res)) {
-								showToast('已完成防火墙规则同步');
-								self.reloadData(false);
-							}
-						});
-					}
-				}, '立即同步规则')
-			])
+			E('div', { 'class': 'ng-pills' }, pills)
 		]));
 
 		box.appendChild(E('div', { 'class': 'ng-switches' }, [
 			E('label', { 'class': 'ng-switch-item' }, [enabledCb, E('span', {}, '启用上网时间控制')]),
-			E('label', { 'class': 'ng-switch-item' }, [proxyCb, E('span', {}, '兼容 Redirect 端口转发代理拦截（OpenClash TUN 模式无需开启）')])
+			E('label', { 'class': 'ng-switch-item' }, [proxyCb, E('span', {}, '兼容 Redirect 端口转发代理拦截（OpenClash TUN 模式无需开启）')]),
+			E('label', { 'class': 'ng-switch-item' }, [E('span', {}, '开机延迟启动：'), bootDelaySel]),
+			E('label', { 'class': 'ng-switch-item' }, [E('span', {}, '后台兜底巡检：'), syncIntSel])
 		]));
 	},
 
@@ -315,7 +405,7 @@ return view.extend({
 		var devs = (this.state.data && this.state.data.devices) ? this.state.data.devices : [];
 		for (var i = 0; i < devs.length; i++) {
 			var dev = devs[i];
-			if (!dev.protected && this.state.selectedMacs[dev.mac])
+			if (!dev.protected && this.state.selectedKeys[dev.key])
 				out.push(dev);
 		}
 		return out;
@@ -324,6 +414,7 @@ return view.extend({
 	renderToolbar: function() {
 		var self = this;
 		var box = this.rootEl.querySelector('#ng-toolbar');
+		var f = this.state.form;
 		var selected = this.getSelectedList();
 
 		var searchInput = E('input', {
@@ -331,7 +422,7 @@ return view.extend({
 			'class': 'cbi-input-text',
 			'placeholder': '搜索主机名 / IP / MAC...',
 			'value': this.state.search,
-			'style': 'width: 210px;'
+			'style': 'width: 200px;'
 		});
 		searchInput.addEventListener('input', function() {
 			self.state.search = searchInput.value || '';
@@ -340,20 +431,32 @@ return view.extend({
 
 		var onlineCb = E('input', {
 			type: 'checkbox',
-			checked: this.state.onlyOnline ? 'checked' : null
+			checked: f.only_online ? 'checked' : null
 		});
 		onlineCb.addEventListener('change', function() {
-			self.state.onlyOnline = onlineCb.checked;
+			f.only_online = onlineCb.checked;
+			self.state.dirty = true;
+			self.renderSummary();
 			self.renderTable();
 		});
 
-		var autoCb = E('input', {
-			type: 'checkbox',
-			checked: this.state.autoRefresh ? 'checked' : null
+		var refreshSel = E('select', { 'class': 'cbi-input-select', 'style': 'width:auto;' }, [
+			E('option', { value: '0', selected: f.web_refresh === '0' ? 'selected' : null }, '关闭自动刷新 (默认)'),
+			E('option', { value: '60', selected: f.web_refresh === '60' ? 'selected' : null }, '60 秒刷新'),
+			E('option', { value: '300', selected: f.web_refresh === '300' ? 'selected' : null }, '5 分钟刷新'),
+			E('option', { value: '3600', selected: f.web_refresh === '3600' ? 'selected' : null }, '60 分钟刷新')
+		]);
+		refreshSel.addEventListener('change', function() {
+			f.web_refresh = refreshSel.value;
+			self.state.dirty = true;
+			self.renderSummary();
 		});
-		autoCb.addEventListener('change', function() {
-			self.state.autoRefresh = autoCb.checked;
-		});
+
+		var addBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-add ng-btn-xs',
+			'click': function() { self.openAddDeviceModal(); }
+		}, '+ 添加设备');
 
 		var batchBtn = E('button', {
 			'type': 'button',
@@ -368,7 +471,7 @@ return view.extend({
 			'type': 'button',
 			'class': 'btn cbi-button cbi-button-neutral ng-btn-xs',
 			'click': function() { self.reloadData(false); }
-		}, '立即刷新');
+		}, '刷新列表');
 
 		var resetBtn = E('button', {
 			'type': 'button',
@@ -387,9 +490,10 @@ return view.extend({
 		box.appendChild(E('div', { 'class': 'ng-toolbar-group' }, [
 			searchInput,
 			E('label', { 'class': 'ng-switch-item' }, [onlineCb, E('span', {}, '仅显示上线设备')]),
-			E('label', { 'class': 'ng-switch-item' }, [autoCb, E('span', {}, '5秒自动刷新')])
+			E('label', { 'class': 'ng-switch-item' }, [E('span', {}, '网页刷新：'), refreshSel])
 		]));
 		box.appendChild(E('div', { 'class': 'ng-toolbar-group' }, [
+			addBtn,
 			batchBtn,
 			refreshBtn,
 			resetBtn
@@ -399,10 +503,11 @@ return view.extend({
 	filteredDevices: function() {
 		var raw = (this.state.data && this.state.data.devices) ? this.state.data.devices : [];
 		var kw = String(this.state.search || '').trim().toLowerCase();
+		var onlyOnline = Boolean(this.state.form.only_online);
 		var out = [];
 		for (var i = 0; i < raw.length; i++) {
 			var dev = raw[i];
-			if (this.state.onlyOnline && !dev.online)
+			if (onlyOnline && !dev.online && !dev.manual)
 				continue;
 			if (kw) {
 				var hay = [dev.hostname || '', dev.mac || '', dev.ip || '', dev.rule_summary || ''].join(' ').toLowerCase();
@@ -416,7 +521,7 @@ return view.extend({
 			var na = ipToNum(a.ip);
 			var nb = ipToNum(b.ip);
 			if (na !== nb) return na - nb;
-			return String(a.mac).localeCompare(String(b.mac));
+			return String(a.key).localeCompare(String(b.key));
 		});
 		return out;
 	},
@@ -431,7 +536,7 @@ return view.extend({
 		for (var i = 0; i < list.length; i++) {
 			if (!list[i].protected) {
 				selectableCount++;
-				if (this.state.selectedMacs[list[i].mac]) checkedCount++;
+				if (this.state.selectedKeys[list[i].key]) checkedCount++;
 			}
 		}
 
@@ -443,8 +548,8 @@ return view.extend({
 		selectAllCb.addEventListener('change', function() {
 			for (var j = 0; j < list.length; j++) {
 				if (!list[j].protected) {
-					if (selectAllCb.checked) self.state.selectedMacs[list[j].mac] = true;
-					else delete self.state.selectedMacs[list[j].mac];
+					if (selectAllCb.checked) self.state.selectedKeys[list[j].key] = true;
+					else delete self.state.selectedKeys[list[j].key];
 				}
 			}
 			self.renderToolbar();
@@ -454,7 +559,7 @@ return view.extend({
 		var tbody = E('tbody', {});
 		if (list.length === 0) {
 			tbody.appendChild(E('tr', {}, [
-				E('td', { 'colspan': '7', 'class': 'ng-empty' }, '当前条件下没有可显示的设备（可取消勾选「仅显示上线设备」查看全部记录）')
+				E('td', { 'colspan': '7', 'class': 'ng-empty' }, '当前条件下没有可显示的设备（可点「+ 添加设备」或取消勾选「仅显示上线设备」）')
 			]));
 		} else {
 			for (var k = 0; k < list.length; k++) {
@@ -485,12 +590,12 @@ return view.extend({
 		var self = this;
 		var rowCb = E('input', {
 			type: 'checkbox',
-			checked: (!dev.protected && this.state.selectedMacs[dev.mac]) ? 'checked' : null,
+			checked: (!dev.protected && this.state.selectedKeys[dev.key]) ? 'checked' : null,
 			disabled: dev.protected ? 'disabled' : null
 		});
 		rowCb.addEventListener('change', function() {
-			if (rowCb.checked) self.state.selectedMacs[dev.mac] = true;
-			else delete self.state.selectedMacs[dev.mac];
+			if (rowCb.checked) self.state.selectedKeys[dev.key] = true;
+			else delete self.state.selectedKeys[dev.key];
 			self.renderToolbar();
 			self.renderTable();
 		});
@@ -503,6 +608,14 @@ return view.extend({
 			'title': '修改设备备注名',
 			'click': function() { self.openRenameModal(dev); }
 		}, '备注');
+
+		var nameLine = [
+			E('span', { 'class': 'ng-dot ' + (dev.online ? 'ng-dot-on' : 'ng-dot-off'), 'title': dev.online ? '在线' : '离线' }),
+			E('strong', {}, displayName)
+		];
+		if (dev.manual)
+			nameLine.push(E('span', { 'class': 'ng-tag-manual' }, '手动'));
+		nameLine.push(editNameBtn);
 
 		var st = statusInfo(dev);
 
@@ -520,7 +633,7 @@ return view.extend({
 				E('option', { value: 'force_allow', selected: dev.override === 'force_allow' ? 'selected' : null }, '临时放行')
 			]);
 			ovrSel.addEventListener('change', function() {
-				callSetDevice(dev.mac, dev.custom_name || '', ovrSel.value).then(function(res) {
+				callSetDevice(dev.key, dev.custom_name || '', ovrSel.value).then(function(res) {
 					if (checkRpcResult(res)) {
 						showToast('已更新设备控制策略');
 						self.reloadData(false);
@@ -528,6 +641,23 @@ return view.extend({
 				});
 			});
 			opsChildren.push(ovrSel);
+
+			if (dev.manual || (!dev.online && (dev.rule_count > 0 || dev.custom_name || dev.override !== 'auto'))) {
+				opsChildren.push(E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-remove ng-btn-xs',
+					'title': '移除该设备记录及其规则',
+					'click': function() {
+						callDeleteDevice(dev.key).then(function(res) {
+							if (checkRpcResult(res)) {
+								delete self.state.selectedKeys[dev.key];
+								showToast('已移除设备记录与关联规则');
+								self.reloadData(false);
+							}
+						});
+					}
+				}, '移除'));
+			}
 		} else {
 			opsChildren.push(E('span', { 'class': 'ng-sub' }, '禁止封锁路由或网关'));
 		}
@@ -535,14 +665,10 @@ return view.extend({
 		return E('tr', {}, [
 			E('td', {}, [rowCb]),
 			E('td', {}, [
-				E('div', {}, [
-					E('span', { 'class': 'ng-dot ' + (dev.online ? 'ng-dot-on' : 'ng-dot-off'), 'title': dev.online ? '在线' : '离线' }),
-					E('strong', {}, displayName),
-					editNameBtn
-				]),
+				E('div', {}, nameLine),
 				dev.custom_name ? E('div', { 'class': 'ng-sub' }, '已自定义备注') : E('span', {})
 			]),
-			E('td', { 'class': 'ng-mono' }, String(dev.mac || '').toUpperCase()),
+			E('td', { 'class': 'ng-mono' }, dev.mac ? String(dev.mac).toUpperCase() : '待上线识别'),
 			E('td', { 'class': 'ng-mono' }, dev.ip || '未分配'),
 			E('td', {}, [
 				E('div', { 'class': 'ng-mono' }, '↑ ' + formatRate(dev.tx_rate) + '  ↓ ' + formatRate(dev.rx_rate)),
@@ -553,6 +679,66 @@ return view.extend({
 				E('div', { 'class': 'ng-sub' }, dev.rule_summary ? dev.rule_summary : '未设置定时规则')
 			]),
 			E('td', {}, [E('div', { 'class': 'ng-ops' }, opsChildren)])
+		]);
+	},
+
+	openAddDeviceModal: function() {
+		var self = this;
+		this.state.modalOpen = true;
+		var nameInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'placeholder': '例如：孩子平板（选填）'
+		});
+		var macInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text ng-mono',
+			'placeholder': '例如：AA:BB:CC:DD:EE:FF（与 IP 二选一或都填）'
+		});
+		var ipInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text ng-mono',
+			'placeholder': '例如：192.168.31.115（与 MAC 二选一或都填）'
+		});
+
+		ui.showModal('手动添加控制设备', [
+			E('div', { 'class': 'ng-sub' }, '添加后设备立即显示在列表中，可设置定时断网与控制策略；设备上线后会自动合并关联。'),
+			E('div', { 'class': 'ng-form-grid' }, [
+				E('span', {}, '主机名 / 备注'), nameInput,
+				E('span', {}, 'MAC 地址'), macInput,
+				E('span', {}, 'IPv4 地址'), ipInput
+			]),
+			E('div', { 'style': 'margin-top: 14px; display:flex; gap:8px; justify-content:flex-end;' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button',
+					'click': function() {
+						self.state.modalOpen = false;
+						ui.hideModal();
+					}
+				}, '取消'),
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-save',
+					'click': function() {
+						var nm = nameInput.value.trim();
+						var mc = macInput.value.trim();
+						var ip = ipInput.value.trim();
+						if (!mc && !ip) {
+							showToast('请至少填写 MAC 地址或 IPv4 地址', 'error');
+							return;
+						}
+						callAddDevice(nm, mc, ip).then(function(res) {
+							if (checkRpcResult(res)) {
+								self.state.modalOpen = false;
+								ui.hideModal();
+								showToast('已添加设备到列表');
+								self.reloadData(false);
+							}
+						});
+					}
+				}, '添加并保存')
+			])
 		]);
 	},
 
@@ -568,7 +754,7 @@ return view.extend({
 		});
 
 		ui.showModal('设置设备备注名', [
-			E('p', {}, '设备 MAC: ' + String(dev.mac).toUpperCase() + (dev.ip ? ' (' + dev.ip + ')' : '')),
+			E('p', {}, '设备标识: ' + (dev.mac ? String(dev.mac).toUpperCase() : dev.key) + (dev.ip ? ' (' + dev.ip + ')' : '')),
 			input,
 			E('div', { 'class': 'right', 'style': 'margin-top: 14px; display:flex; gap:8px; justify-content:flex-end;' }, [
 				E('button', {
@@ -583,7 +769,7 @@ return view.extend({
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-save',
 					'click': function() {
-						callSetDevice(dev.mac, input.value.trim(), dev.override || 'auto').then(function(res) {
+						callSetDevice(dev.key, input.value.trim(), dev.override || 'auto').then(function(res) {
 							self.state.modalOpen = false;
 							ui.hideModal();
 							if (checkRpcResult(res)) self.reloadData(false);
@@ -718,7 +904,7 @@ return view.extend({
 				self.state.data = data;
 				self.refreshUI();
 				for (var i = 0; i < data.devices.length; i++) {
-					if (data.devices[i].mac === dev.mac) {
+					if (data.devices[i].key === dev.key) {
 						renderExistingRules(data.devices[i].rules || []);
 						return;
 					}
@@ -729,8 +915,8 @@ return view.extend({
 
 		renderExistingRules(dev.rules || []);
 
-		ui.showModal('定时联网控制 — ' + (dev.hostname || dev.mac), [
-			E('div', { 'class': 'ng-sub', 'style': 'margin-bottom:8px;' }, 'MAC: ' + String(dev.mac).toUpperCase() + (dev.ip ? '  |  IPv4: ' + dev.ip : '')),
+		ui.showModal('定时联网控制 — ' + (dev.hostname || dev.mac || dev.ip), [
+			E('div', { 'class': 'ng-sub', 'style': 'margin-bottom:8px;' }, 'MAC: ' + (dev.mac ? String(dev.mac).toUpperCase() : '待上线识别') + (dev.ip ? '  |  IPv4: ' + dev.ip : '')),
 			E('h4', { 'style': 'margin: 6px 0;' }, '已配置规则'),
 			rulesBox,
 			formTitle,
@@ -750,7 +936,7 @@ return view.extend({
 					'class': 'btn cbi-button cbi-button-save',
 					'click': function() {
 						var v = editor.getValues();
-						callSaveRule(editingRuleId, dev.mac, true, v.mode, v.days, v.start, v.stop, v.note, dev.hostname || '').then(function(res) {
+						callSaveRule(editingRuleId, dev.key, true, v.mode, v.days, v.start, v.stop, v.note, dev.hostname || '').then(function(res) {
 							if (checkRpcResult(res)) {
 								showToast(editingRuleId ? '规则已更新并生效' : '规则已添加并生效');
 								editingRuleId = '';
@@ -773,10 +959,10 @@ return view.extend({
 		this.state.modalOpen = true;
 		var editor = this.buildRuleEditor({ mode: 'block', days: '1 2 3 4 5 6 7', start: '00:00', stop: '08:00', note: '批量定时' });
 		var names = [];
-		var macs = [];
+		var keys = [];
 		for (var i = 0; i < devices.length; i++) {
-			names.push((devices[i].hostname || '未知设备') + ' (' + (devices[i].ip || devices[i].mac) + ')');
-			macs.push(devices[i].mac);
+			names.push((devices[i].hostname || '未知设备') + ' (' + (devices[i].ip || devices[i].mac || devices[i].key) + ')');
+			keys.push(devices[i].key);
 		}
 
 		ui.showModal('批量设置定时联网控制 (' + String(devices.length) + ' 台设备)', [
@@ -796,12 +982,12 @@ return view.extend({
 					'class': 'btn cbi-button cbi-button-save',
 					'click': function() {
 						var v = editor.getValues();
-						callBatchRule(macs, true, v.mode, v.days, v.start, v.stop, v.note).then(function(res) {
+						callBatchRule(keys, true, v.mode, v.days, v.start, v.stop, v.note).then(function(res) {
 							self.state.modalOpen = false;
 							ui.hideModal();
 							if (checkRpcResult(res)) {
-								showToast('已为 ' + String(macs.length) + ' 台设备添加定时规则');
-								self.state.selectedMacs = {};
+								showToast('已为 ' + String(keys.length) + ' 台设备添加定时规则');
+								self.state.selectedKeys = {};
 								self.reloadData(false);
 							}
 						});

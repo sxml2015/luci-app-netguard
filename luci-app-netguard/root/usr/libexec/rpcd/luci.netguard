@@ -4,6 +4,7 @@
 UCI_BIN="${NETGUARD_UCI:-uci}"
 CTL_BIN="${NETGUARD_CTL:-/usr/sbin/netguard-ctl}"
 INIT_BIN="${NETGUARD_INIT:-/etc/init.d/netguard}"
+STATE_DIR="${NETGUARD_STATE_DIR:-/var/run/netguard}"
 
 JSHN_OK=0
 if [ -r /usr/share/libubox/jshn.sh ]; then
@@ -36,6 +37,45 @@ valid_mac() {
 	return 1
 }
 
+valid_ipv4() {
+	printf '%s\n' "$1" | awk '
+		/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+			n = split($0, a, ".")
+			if (n != 4) exit 1
+			for (i = 1; i <= 4; i++) {
+				if (a[i] + 0 < 0 || a[i] + 0 > 255) exit 1
+			}
+			if (a[1] + 0 == 0) exit 1
+			exit 0
+		}
+		{ exit 1 }
+	'
+}
+
+parse_target_key() {
+	local raw="$1"
+	TARGET_KEY=""
+	TARGET_MAC=""
+	TARGET_IP=""
+	case "$raw" in
+		ip:*)
+			local ip_part="${raw#ip:}"
+			valid_ipv4 "$ip_part" || return 1
+			TARGET_IP="$ip_part"
+			TARGET_KEY="ip:$ip_part"
+			return 0
+			;;
+		*)
+			local m_part
+			m_part="$(norm_mac "$raw")"
+			valid_mac "$m_part" || return 1
+			TARGET_MAC="$m_part"
+			TARGET_KEY="$m_part"
+			return 0
+			;;
+	esac
+}
+
 valid_time() {
 	case "$1" in
 		[01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) return 0 ;;
@@ -45,6 +85,16 @@ valid_time() {
 
 clean_text() {
 	printf '%s' "$1" | tr -d '\r\n\t' | sed "s/['\"|\\\\]//g" | cut -c1-64
+}
+
+clamp_int() {
+	local val="$1" lo="$2" hi="$3"
+	case "$val" in
+		""|*[!0-9]*) return 1 ;;
+	esac
+	[ "$val" -lt "$lo" ] && val="$lo"
+	[ "$val" -gt "$hi" ] && val="$hi"
+	printf '%s' "$val"
 }
 
 normalize_days() {
@@ -158,29 +208,62 @@ get_macs_array() {
 	fi
 }
 
-find_device_section() {
-	local target="$1"
-	"$UCI_BIN" -q show netguard 2>/dev/null | awk -F'=' -v m="$target" '
+find_device_section_by_key() {
+	local key="$1"
+	"$UCI_BIN" -q show netguard 2>/dev/null | awk -F'=' -v k="$key" '
 		$1 ~ /^netguard\.[^.]+$/ {
 			split($1, a, ".")
-			t = $2
-			gsub(/\x27/, "", t)
+			t = $2; gsub(/\x27/, "", t)
 			stype[a[2]] = t
+			secs[a[2]] = 1
 		}
 		$1 ~ /^netguard\.[^.]+\.mac$/ {
 			split($1, a, ".")
-			v = $2
-			gsub(/\x27/, "", v)
-			v = tolower(v)
-			gsub(/-/, ":", v)
+			v = $2; gsub(/\x27/, "", v); v = tolower(v); gsub(/-/, ":", v)
 			mac[a[2]] = v
 		}
+		$1 ~ /^netguard\.[^.]+\.ip$/ {
+			split($1, a, ".")
+			v = $2; gsub(/\x27/, "", v)
+			dip[a[2]] = v
+		}
 		END {
-			for (s in mac) {
-				if (stype[s] == "device" && mac[s] == m) {
+			for (s in secs) {
+				if (stype[s] != "device") continue
+				eff = (mac[s] != "" ? mac[s] : (dip[s] != "" ? "ip:" dip[s] : ""))
+				if (eff == k) {
 					print s
 					exit
 				}
+			}
+		}
+	'
+}
+
+find_sections_by_key() {
+	local key="$1"
+	"$UCI_BIN" -q show netguard 2>/dev/null | awk -F'=' -v k="$key" '
+		$1 ~ /^netguard\.[^.]+$/ {
+			split($1, a, ".")
+			t = $2; gsub(/\x27/, "", t)
+			stype[a[2]] = t
+			secs[a[2]] = 1
+		}
+		$1 ~ /^netguard\.[^.]+\.mac$/ {
+			split($1, a, ".")
+			v = $2; gsub(/\x27/, "", v); v = tolower(v); gsub(/-/, ":", v)
+			mac[a[2]] = v
+		}
+		$1 ~ /^netguard\.[^.]+\.ip$/ {
+			split($1, a, ".")
+			v = $2; gsub(/\x27/, "", v)
+			dip[a[2]] = v
+		}
+		END {
+			for (s in secs) {
+				if (stype[s] != "device" && stype[s] != "rule") continue
+				eff = (mac[s] != "" ? mac[s] : (dip[s] != "" ? "ip:" dip[s] : ""))
+				if (eff == k) print s
 			}
 		}
 	'
@@ -198,12 +281,21 @@ ensure_global_section() {
 	fi
 }
 
+wake_daemon() {
+	local pid
+	if [ -r "$STATE_DIR/daemon.pid" ]; then
+		pid="$(cat "$STATE_DIR/daemon.pid" 2>/dev/null)"
+		[ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null || true
+	fi
+}
+
 sync_and_reload() {
 	"$UCI_BIN" commit netguard >/dev/null 2>&1 || true
 	if [ "${1:-0}" = "1" ] && [ -x "$INIT_BIN" ] && [ -z "${NETGUARD_TEST_MODE:-}" ]; then
 		"$INIT_BIN" reload >/dev/null 2>&1 || true
 	fi
 	"$CTL_BIN" sync >/dev/null 2>&1 || true
+	wake_daemon
 }
 
 case "$1" in
@@ -213,15 +305,30 @@ case "$1" in
 	"get_status": {},
 	"set_global": {
 		"enabled": true,
-		"block_proxy": true
+		"block_proxy": true,
+		"boot_delay": "string",
+		"sync_interval": "string",
+		"only_online": true,
+		"web_refresh": "string",
+		"apply": true
+	},
+	"add_device": {
+		"name": "string",
+		"mac": "string",
+		"ip": "string"
+	},
+	"delete_device": {
+		"key": "string"
 	},
 	"set_device": {
+		"key": "string",
 		"mac": "string",
 		"name": "string",
 		"override": "string"
 	},
 	"save_rule": {
 		"id": "string",
+		"key": "string",
 		"mac": "string",
 		"enabled": true,
 		"mode": "string",
@@ -266,21 +373,111 @@ EOF
 				ensure_global_section
 				en="$(get_bool_var enabled)"
 				bp="$(get_bool_var block_proxy)"
+				oo="$(get_bool_var only_online)"
+				bd_raw="$(get_var boot_delay)"
+				si_raw="$(get_var sync_interval)"
+				wr_raw="$(get_var web_refresh)"
+				do_apply="$(get_bool_var apply)"
+				[ -n "$do_apply" ] || do_apply="1"
+
 				[ -n "$en" ] && "$UCI_BIN" set "netguard.global.enabled=$en"
 				[ -n "$bp" ] && "$UCI_BIN" set "netguard.global.block_proxy=$bp"
-				sync_and_reload 1
+				[ -n "$oo" ] && "$UCI_BIN" set "netguard.global.only_online=$oo"
+				if [ -n "$bd_raw" ]; then
+					bd="$(clamp_int "$bd_raw" 0 600)" || emit_err "Invalid boot_delay"
+					"$UCI_BIN" set "netguard.global.boot_delay=$bd"
+				fi
+				if [ -n "$si_raw" ]; then
+					si="$(clamp_int "$si_raw" 60 86400)" || emit_err "Invalid sync_interval"
+					"$UCI_BIN" set "netguard.global.sync_interval=$si"
+				fi
+				if [ -n "$wr_raw" ]; then
+					wr="$(clamp_int "$wr_raw" 0 86400)" || emit_err "Invalid web_refresh"
+					"$UCI_BIN" set "netguard.global.web_refresh=$wr"
+				fi
+
+				if [ "$do_apply" = "1" ]; then
+					sync_and_reload 1
+				else
+					"$UCI_BIN" commit netguard >/dev/null 2>&1 || true
+				fi
+				emit_ok
+				;;
+			add_device)
+				read_input
+				name="$(clean_text "$(get_var name)")"
+				mac_raw="$(get_var mac)"
+				ip_raw="$(get_var ip)"
+				mac=""
+				ip=""
+
+				if [ -n "$mac_raw" ]; then
+					mac="$(norm_mac "$mac_raw")"
+					valid_mac "$mac" || emit_err "MAC 地址格式无效（例 AA:BB:CC:DD:EE:FF）"
+				fi
+				if [ -n "$ip_raw" ]; then
+					ip="$ip_raw"
+					valid_ipv4 "$ip" || emit_err "IPv4 地址格式无效（例 192.168.31.115）"
+				fi
+				if [ -z "$mac" ] && [ -z "$ip" ]; then
+					emit_err "请至少填写 MAC 地址或 IPv4 地址"
+				fi
+
+				if [ -z "$mac" ] && [ -n "$ip" ]; then
+					resolved="$("$CTL_BIN" resolve_mac "$ip" 2>/dev/null || true)"
+					if valid_mac "$resolved"; then
+						mac="$resolved"
+					fi
+				fi
+
+				if [ -n "$mac" ]; then
+					lookup_key="$mac"
+				else
+					lookup_key="ip:$ip"
+				fi
+
+				sec="$(find_device_section_by_key "$lookup_key")"
+				if [ -z "$sec" ]; then
+					sec="$("$UCI_BIN" add netguard device)"
+					[ -n "$sec" ] || emit_err "Failed to create device section"
+				fi
+
+				"$UCI_BIN" set "netguard.$sec.manual=1"
+				[ -n "$mac" ] && "$UCI_BIN" set "netguard.$sec.mac=$mac"
+				[ -n "$ip" ] && "$UCI_BIN" set "netguard.$sec.ip=$ip"
+				if [ -n "$name" ]; then
+					"$UCI_BIN" set "netguard.$sec.name=$name"
+				fi
+
+				sync_and_reload 0
+				emit_ok
+				;;
+			delete_device)
+				read_input
+				raw_key="$(get_var key)"
+				parse_target_key "$raw_key" || emit_err "Invalid device key"
+				for sec in $(find_sections_by_key "$TARGET_KEY"); do
+					"$UCI_BIN" delete "netguard.$sec" >/dev/null 2>&1 || true
+				done
+				sync_and_reload 0
 				emit_ok
 				;;
 			set_device)
 				read_input
-				mac="$(norm_mac "$(get_var mac)")"
-				valid_mac "$mac" || emit_err "Invalid MAC address"
+				raw_key="$(get_var key)"
+				[ -n "$raw_key" ] || raw_key="$(get_var mac)"
+				parse_target_key "$raw_key" || emit_err "Invalid device identifier"
 
-				sec="$(find_device_section "$mac")"
+				sec="$(find_device_section_by_key "$TARGET_KEY")"
 				if [ -z "$sec" ]; then
 					sec="$("$UCI_BIN" add netguard device)"
 					[ -n "$sec" ] || emit_err "Failed to create device section"
-					"$UCI_BIN" set "netguard.$sec.mac=$mac"
+					if [ -n "$TARGET_MAC" ]; then
+						"$UCI_BIN" set "netguard.$sec.mac=$TARGET_MAC"
+					else
+						"$UCI_BIN" set "netguard.$sec.ip=$TARGET_IP"
+						"$UCI_BIN" set "netguard.$sec.manual=1"
+					fi
 				fi
 
 				name="$(get_var name)"
@@ -312,8 +509,9 @@ EOF
 			save_rule)
 				read_input
 				rid="$(get_var id)"
-				mac="$(norm_mac "$(get_var mac)")"
-				valid_mac "$mac" || emit_err "Invalid MAC address"
+				raw_key="$(get_var key)"
+				[ -n "$raw_key" ] || raw_key="$(get_var mac)"
+				parse_target_key "$raw_key" || emit_err "Invalid device identifier"
 
 				mode="$(get_var mode)"
 				[ "$mode" = "allow" ] || mode="block"
@@ -343,7 +541,13 @@ EOF
 					[ -n "$sec" ] || emit_err "Failed to create rule section"
 				fi
 
-				"$UCI_BIN" set "netguard.$sec.mac=$mac"
+				if [ -n "$TARGET_MAC" ]; then
+					"$UCI_BIN" set "netguard.$sec.mac=$TARGET_MAC"
+					"$UCI_BIN" -q delete "netguard.$sec.ip" || true
+				else
+					"$UCI_BIN" set "netguard.$sec.ip=$TARGET_IP"
+					"$UCI_BIN" -q delete "netguard.$sec.mac" || true
+				fi
 				"$UCI_BIN" set "netguard.$sec.enabled=$en"
 				"$UCI_BIN" set "netguard.$sec.mode=$mode"
 				"$UCI_BIN" set "netguard.$sec.days=$days"
@@ -377,11 +581,14 @@ EOF
 
 				count=0
 				for raw_m in $(get_macs_array); do
-					mac="$(norm_mac "$raw_m")"
-					valid_mac "$mac" || continue
+					parse_target_key "$raw_m" || continue
 					sec="$("$UCI_BIN" add netguard rule)"
 					[ -n "$sec" ] || continue
-					"$UCI_BIN" set "netguard.$sec.mac=$mac"
+					if [ -n "$TARGET_MAC" ]; then
+						"$UCI_BIN" set "netguard.$sec.mac=$TARGET_MAC"
+					else
+						"$UCI_BIN" set "netguard.$sec.ip=$TARGET_IP"
+					fi
 					"$UCI_BIN" set "netguard.$sec.enabled=$en"
 					"$UCI_BIN" set "netguard.$sec.mode=$mode"
 					"$UCI_BIN" set "netguard.$sec.days=$days"
@@ -423,8 +630,8 @@ EOF
 				read_input
 				mac="$(get_var mac)"
 				if [ -n "$mac" ] && [ "$mac" != "all" ]; then
-					mac="$(norm_mac "$mac")"
-					valid_mac "$mac" || emit_err "Invalid MAC address"
+					parse_target_key "$mac" || emit_err "Invalid device key"
+					mac="$TARGET_KEY"
 				else
 					mac="all"
 				fi
@@ -434,6 +641,7 @@ EOF
 			apply_now)
 				cat >/dev/null
 				"$CTL_BIN" sync >/dev/null 2>&1 || true
+				wake_daemon
 				emit_ok
 				;;
 			*)

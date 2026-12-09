@@ -12,6 +12,8 @@
 			"ubus": {
 				"luci.netguard": [
 					"set_global",
+					"add_device",
+					"delete_device",
 					"set_device",
 					"save_rule",
 					"batch_rule",

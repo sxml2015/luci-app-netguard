@@ -376,7 +376,7 @@ printf 'x96' > "$SCENARIO_FILE"
 cat > "$MOCK_BIN/ip" <<'EOF'
 #!/bin/sh
 sc="$(cat "$MOCK_SCENARIO_FILE")"
-if [ "$sc" = "x96" ]; then
+if [ "$sc" = "x96" ] || [ "$sc" = "x96_extra" ]; then
 	case "$*" in
 		"-4 addr show dev br-lan"|"-4 addr show")
 			printf '2: br-lan: <BROADCAST,MULTICAST,UP>\n    inet 192.168.31.2/24 brd 192.168.31.255 scope global br-lan\n'
@@ -388,6 +388,9 @@ if [ "$sc" = "x96" ]; then
 			printf '192.168.31.115 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\n'
 			printf '192.168.31.116 dev br-lan lladdr aa:bb:cc:dd:ee:02 REACHABLE\n'
 			printf '192.168.31.200 dev br-lan lladdr aa:bb:cc:dd:ee:09 FAILED\n'
+			if [ "$sc" = "x96_extra" ]; then
+				printf '192.168.31.130 dev br-lan lladdr aa:bb:cc:dd:ee:99 REACHABLE\n'
+			fi
 			;;
 	esac
 else
@@ -598,7 +601,76 @@ assert by_mac["aa:bb:cc:dd:ee:01"]["rx_bytes"] == 0
 PY
 pass "traffic accumulation across counter reset + reset_traffic"
 
-# 5f. Cleanup check
+# 5f. Global preferences persistence (Save vs Save & Apply)
+printf '{"enabled":true,"block_proxy":false,"boot_delay":"120","sync_interval":"7200","only_online":false,"web_refresh":"60","apply":false}' | sh "$RPCD" call set_global >/dev/null
+st="$(printf '{}' | sh "$RPCD" call get_status)"
+python - "$st" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["boot_delay"] == 120
+assert d["sync_interval"] == 7200
+assert d["only_online"] is False
+assert d["web_refresh"] == 60
+PY
+printf '{"enabled":true,"block_proxy":false,"boot_delay":"60","sync_interval":"3600","only_online":true,"web_refresh":"0","apply":true}' | sh "$RPCD" call set_global >/dev/null
+pass "global settings persistence (boot_delay, sync_interval, only_online, web_refresh)"
+
+# 5g. Event-driven daemon sleep calculation (next_sleep)
+export NETGUARD_NOW_EPOCH="$(python -c "import calendar; print(calendar.timegm((2026,12,9,12,0,0,0,0,0)))")"
+ns1="$("$CTL" next_sleep)"
+[ "$ns1" = "3600" ] || fail "Expected next_sleep=3600 at 12:00, got $ns1"
+export NETGUARD_NOW_EPOCH="$(python -c "import calendar; print(calendar.timegm((2026,12,9,23,50,10,0,0,0)))")"
+ns2="$("$CTL" next_sleep)"
+[ "$ns2" = "591" ] || fail "Expected next_sleep=591 at 23:50:10 before 00:00, got $ns2"
+pass "event-driven daemon next_sleep (3600s idle, 591s before 00:00 boundary)"
+
+# 5h. Manual device addition (MAC+IP and IP-only) + auto-merge on online + delete_device
+export NETGUARD_NOW_EPOCH="$(python -c "import calendar; print(calendar.timegm((2026,12,9,2,0,0,0,0,0)))")"
+printf '{"name":"Kid-Tablet","mac":"AA-BB-CC-DD-EE-77","ip":"192.168.31.125"}' | sh "$RPCD" call add_device >/dev/null
+printf '{"name":"Smart-TV","mac":"","ip":"192.168.31.130"}' | sh "$RPCD" call add_device >/dev/null
+printf '{"key":"ip:192.168.31.130","enabled":true,"mode":"block","days":"1 2 3 4 5 6 7","start":"00:00","stop":"08:00","note":"tv"}' | sh "$RPCD" call save_rule >/dev/null
+st="$(printf '{}' | sh "$RPCD" call get_status)"
+python - "$st" "$IPT_DIR/filter__NETGUARD_BLK" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+by_key = {x["key"]: x for x in d["devices"]}
+assert by_key["aa:bb:cc:dd:ee:77"]["manual"] is True and by_key["aa:bb:cc:dd:ee:77"]["online"] is False
+assert by_key["ip:192.168.31.130"]["manual"] is True and by_key["ip:192.168.31.130"]["blocked"] is True
+assert "192.168.31.130" in open(sys.argv[2]).read()
+PY
+printf 'x96_extra' > "$SCENARIO_FILE"
+"$CTL" sync
+st="$(printf '{}' | sh "$RPCD" call get_status)"
+python - "$st" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+by_key = {x["key"]: x for x in d["devices"]}
+assert "ip:192.168.31.130" not in by_key
+tv = by_key["aa:bb:cc:dd:ee:99"]
+assert tv["online"] is True and tv["hostname"] == "Smart-TV" and tv["rule_count"] == 1 and tv["blocked"] is True
+PY
+printf '{"key":"aa:bb:cc:dd:ee:77"}' | sh "$RPCD" call delete_device >/dev/null
+printf '{"key":"aa:bb:cc:dd:ee:99"}' | sh "$RPCD" call delete_device >/dev/null
+st="$(printf '{}' | sh "$RPCD" call get_status)"
+python - "$st" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+by_key = {x["key"]: x for x in d["devices"]}
+assert "aa:bb:cc:dd:ee:77" not in by_key
+tv = by_key["aa:bb:cc:dd:ee:99"]
+assert tv["online"] is True and tv["manual"] is False and tv["rule_count"] == 0 and tv["blocked"] is False
+PY
+printf 'x96' > "$SCENARIO_FILE"
+st="$(printf '{}' | sh "$RPCD" call get_status)"
+python - "$st" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+keys = {x["key"] for x in d["devices"]}
+assert "aa:bb:cc:dd:ee:77" not in keys and "aa:bb:cc:dd:ee:99" not in keys
+PY
+pass "manual add_device (MAC & IP-only), auto-merge on online, and delete_device"
+
+# 5i. Cleanup check
 "$CTL" cleanup
 [ ! -e "$IPT_DIR/filter__NETGUARD_BLK" ] || fail "NETGUARD_BLK still exists"
 [ ! -e "$IPT_DIR/mangle__NETGUARD_PRE" ] || fail "NETGUARD_PRE still exists"
@@ -608,7 +680,7 @@ pass "traffic accumulation across counter reset + reset_traffic"
 pass "cleanup removes all custom iptables/ip6tables jumps and chains"
 
 # 6. Verify IPK package structure if built
-IPK="$ROOT_DIR/dist/luci-app-netguard_1.0.0_all.ipk"
+IPK="$ROOT_DIR/dist/luci-app-netguard_1.1.0_all.ipk"
 if [ -f "$IPK" ]; then
 	python - "$IPK" <<'PY'
 import io, sys, tarfile
@@ -629,7 +701,9 @@ with tarfile.open(sys.argv[1], "r:gz") as outer:
             assert modes.get(exe) == 0o755, f"Expected 0755 on {exe}, got {oct(modes.get(exe, 0))}"
         assert "./www/luci-static/resources/view/netguard/overview.js" in modes
 PY
-	pass "dist/luci-app-netguard_1.0.0_all.ipk archive & 0755 permissions verified"
+	pass "dist/luci-app-netguard_1.1.0_all.ipk archive & 0755 permissions verified"
+else
+	fail "Missing built ipk: $IPK"
 fi
 
 echo "ALL TESTS PASSED"

@@ -1,7 +1,7 @@
 #!/bin/sh
 # NetGuard backend controller for fw3/iptables + conntrack + LuCI 25.12
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 UCI_BIN="${NETGUARD_UCI:-uci}"
 IPT_BIN="${NETGUARD_IPTABLES:-iptables}"
@@ -15,8 +15,10 @@ ARP_FILE="${NETGUARD_ARP_FILE:-/proc/net/arp}"
 ETHERS_FILE="${NETGUARD_ETHERS_FILE:-/etc/ethers}"
 NF_CONNTRACK_FILE="${NETGUARD_NF_CONNTRACK_FILE:-/proc/net/nf_conntrack}"
 SYS_NET="${NETGUARD_SYS_NET:-/sys/class/net}"
+UPTIME_FILE="${NETGUARD_UPTIME_FILE:-/proc/uptime}"
 
 LOCK_DIR="$STATE_DIR/lock"
+DAEMON_PID_FILE="$STATE_DIR/daemon.pid"
 TRAFFIC_DB="$STATE_DIR/traffic.db"
 BLOCKED_SIG_FILE="$STATE_DIR/blocked.sig"
 BLOCKED_IPS_FILE="$STATE_DIR/blocked.ips"
@@ -264,6 +266,10 @@ parse_uci_show() {
 load_config() {
 	CFG_ENABLED="1"
 	CFG_BLOCK_PROXY="0"
+	CFG_BOOT_DELAY="60"
+	CFG_SYNC_INTERVAL="3600"
+	CFG_ONLY_ONLINE="1"
+	CFG_WEB_REFRESH="0"
 
 	: > "$WORK_DIR/devices_cfg"
 	: > "$WORK_DIR/rules_cfg"
@@ -271,6 +277,13 @@ load_config() {
 	parse_uci_show netguard > "$WORK_DIR/uci.netguard"
 
 	eval "$(awk -F'|' '
+		function clamp_int(s, lo, hi, def,   v) {
+			if (s !~ /^[0-9]+$/) return def
+			v = s + 0
+			if (v < lo) return lo
+			if (v > hi) return hi
+			return v
+		}
 		$1 == "global" && $3 == "enabled" {
 			v = ($4 == "0" ? "0" : "1")
 			print "CFG_ENABLED=\"" v "\""
@@ -279,37 +292,61 @@ load_config() {
 			v = ($4 == "1" ? "1" : "0")
 			print "CFG_BLOCK_PROXY=\"" v "\""
 		}
+		$1 == "global" && $3 == "boot_delay" {
+			print "CFG_BOOT_DELAY=\"" clamp_int($4, 0, 600, 60) "\""
+		}
+		$1 == "global" && $3 == "sync_interval" {
+			print "CFG_SYNC_INTERVAL=\"" clamp_int($4, 60, 86400, 3600) "\""
+		}
+		$1 == "global" && $3 == "only_online" {
+			v = ($4 == "0" ? "0" : "1")
+			print "CFG_ONLY_ONLINE=\"" v "\""
+		}
+		$1 == "global" && $3 == "web_refresh" {
+			print "CFG_WEB_REFRESH=\"" clamp_int($4, 0, 86400, 0) "\""
+		}
 	' "$WORK_DIR/uci.netguard")"
 
-	# Emit device records: section|mac|name|override
+	# Emit device records: section|key|mac|ip|name|override|manual
 	awk -F'|' '
+		function is_mac(m) { return (m ~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/ && m != "00:00:00:00:00:00") }
+		function is_ip(ip) { return (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) }
 		$2 == "device" && $3 == "" {
 			if (!seen_dev[$1]++) order[++dcnt] = $1
 		}
 		$2 == "device" && $3 == "mac" { d_mac[$1] = tolower($4) }
+		$2 == "device" && $3 == "ip" { d_ip[$1] = $4 }
 		$2 == "device" && $3 == "name" { d_name[$1] = $4 }
 		$2 == "device" && $3 == "override" { d_ovr[$1] = $4 }
+		$2 == "device" && $3 == "manual" { d_man[$1] = $4 }
 		END {
 			for (i = 1; i <= dcnt; i++) {
 				s = order[i]
-				m = d_mac[s]
-				gsub(/-/, ":", m)
-				if (m !~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/) continue
+				m = d_mac[s]; gsub(/-/, ":", m)
+				if (!is_mac(m)) m = ""
+				dip = d_ip[s]
+				if (!is_ip(dip)) dip = ""
+				if (m == "" && dip == "") continue
+				k = (m != "" ? m : "ip:" dip)
 				ovr = d_ovr[s]
 				if (ovr != "force_block" && ovr != "force_allow") ovr = "auto"
+				man = (d_man[s] == "1" ? "1" : "0")
 				nm = d_name[s]
 				gsub(/[|\r\n]/, " ", nm)
-				print s "|" m "|" nm "|" ovr
+				print s "|" k "|" m "|" dip "|" nm "|" ovr "|" man
 			}
 		}
 	' "$WORK_DIR/uci.netguard" > "$WORK_DIR/devices_cfg"
 
-	# Emit rule records: section|mac|enabled|mode|days|start|stop|note|hostname
+	# Emit rule records: section|key|enabled|mode|days|start|stop|note|hostname
 	awk -F'|' '
+		function is_mac(m) { return (m ~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/ && m != "00:00:00:00:00:00") }
+		function is_ip(ip) { return (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) }
 		$2 == "rule" && $3 == "" {
 			if (!seen_r[$1]++) order[++rcnt] = $1
 		}
 		$2 == "rule" && $3 == "mac" { r_mac[$1] = tolower($4) }
+		$2 == "rule" && $3 == "ip" { r_ip[$1] = $4 }
 		$2 == "rule" && $3 == "enabled" { r_en[$1] = $4 }
 		$2 == "rule" && $3 == "mode" { r_mode[$1] = $4 }
 		$2 == "rule" && $3 == "days" { r_days[$1] = $4 }
@@ -321,9 +358,12 @@ load_config() {
 		END {
 			for (i = 1; i <= rcnt; i++) {
 				s = order[i]
-				m = r_mac[s]
-				gsub(/-/, ":", m)
-				if (m !~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/) continue
+				m = r_mac[s]; gsub(/-/, ":", m)
+				if (!is_mac(m)) m = ""
+				rip = r_ip[s]
+				if (!is_ip(rip)) rip = ""
+				if (m == "" && rip == "") continue
+				k = (m != "" ? m : "ip:" rip)
 				en = (r_en[s] == "0" ? "0" : "1")
 				mode = (r_mode[s] == "allow" ? "allow" : "block")
 				days = r_days[s]
@@ -336,7 +376,7 @@ load_config() {
 				hs = r_host[s]
 				gsub(/[|\r\n]/, " ", nt)
 				gsub(/[|\r\n]/, " ", hs)
-				print s "|" m "|" en "|" mode "|" days "|" st "|" sp "|" nt "|" hs
+				print s "|" k "|" en "|" mode "|" days "|" st "|" sp "|" nt "|" hs
 			}
 		}
 	' "$WORK_DIR/uci.netguard" > "$WORK_DIR/rules_cfg"
@@ -530,9 +570,72 @@ discover_devices() {
 	' > "$WORK_DIR/active_ips"
 }
 
+reconcile_ip_only_devices() {
+	local changed=0 sec resolved ip
+	awk -F'|' '
+		BEGIN {
+			while ((getline l < "'"$WORK_DIR/static_hosts"'") > 0) {
+				split(l, f, "|"); if (f[2] != "" && !(f[2] in ip2m)) ip2m[f[2]] = f[1]
+			}
+			while ((getline l < "'"$WORK_DIR/leases"'") > 0) {
+				split(l, f, "|"); if (f[2] != "") ip2m[f[2]] = f[1]
+			}
+			while ((getline l < "'"$WORK_DIR/arp"'") > 0) {
+				split(l, f, "|"); if (f[1] != "") ip2m[f[1]] = f[3]
+			}
+			while ((getline l < "'"$WORK_DIR/neigh"'") > 0) {
+				split(l, f, "|"); if (f[1] != "") ip2m[f[1]] = f[3]
+			}
+		}
+		substr($2, 1, 3) == "ip:" {
+			ip = substr($2, 4)
+			if (ip in ip2m) print $1 "|" ip2m[ip]
+		}
+	' "$WORK_DIR/devices_cfg" "$WORK_DIR/rules_cfg" > "$WORK_DIR/ip_resolve"
+
+	if [ -s "$WORK_DIR/ip_resolve" ]; then
+		while IFS='|' read -r sec resolved; do
+			[ -n "$sec" ] || continue
+			valid_mac "$resolved" || continue
+			"$UCI_BIN" set "netguard.$sec.mac=$resolved" >/dev/null 2>&1 || continue
+			changed=1
+		done < "$WORK_DIR/ip_resolve"
+	fi
+
+	if [ "$changed" = "1" ]; then
+		"$UCI_BIN" commit netguard >/dev/null 2>&1 || true
+		load_config
+	fi
+}
+
+do_resolve_mac() {
+	local target_ip="$1" now
+	valid_ipv4 "$target_ip" || return 0
+	now="$(now_epoch)"
+	detect_lan_network
+	discover_devices "$now"
+	awk -F'|' -v tip="$target_ip" '
+		BEGIN {
+			while ((getline l < "'"$WORK_DIR/static_hosts"'") > 0) {
+				split(l, f, "|"); if (f[2] == tip && res == "") res = f[1]
+			}
+			while ((getline l < "'"$WORK_DIR/leases"'") > 0) {
+				split(l, f, "|"); if (f[2] == tip) res = f[1]
+			}
+			while ((getline l < "'"$WORK_DIR/arp"'") > 0) {
+				split(l, f, "|"); if (f[1] == tip) res = f[3]
+			}
+			while ((getline l < "'"$WORK_DIR/neigh"'") > 0) {
+				split(l, f, "|"); if (f[1] == tip) res = f[3]
+			}
+			if (res != "") print res
+		}
+	'
+}
+
 # Build merged device table + evaluate rules
 # Output $WORK_DIR/evaluated:
-#   mac|ip|hostname|online|override|blocked|reason|protected|protect_role|rule_count|rule_summary|dev_cfg_name
+#   key|mac|ip|hostname|online|override|blocked|reason|protected|protect_role|rule_count|rule_summary|custom_name|manual
 evaluate_all() {
 	local now="$1" dow cur
 	set -- $(get_time_fields "$now")
@@ -566,8 +669,8 @@ evaluate_all() {
 		for (i = 1; i <= n; i++) if ((a[i]+0) in map) s = s (s == "" ? "" : "、") map[a[i]+0]
 		return (s == "" ? "未设" : s)
 	}
-	function add_mac(m) {
-		if (!(m in seen_mac)) { seen_mac[m] = 1; macs[++m_cnt] = m }
+	function add_key(k) {
+		if (!(k in seen_key)) { seen_key[k] = 1; keys[++k_cnt] = k }
 	}
 	function in_lan(ip,   a,v,k) {
 		if (nc == 0) return 1
@@ -590,14 +693,14 @@ evaluate_all() {
 
 		while ((getline l < "'"$WORK_DIR/leases"'") > 0) {
 			split(l, f, "|")
-			m = f[1]; add_mac(m)
+			m = f[1]; add_key(m)
 			lease_ip[m] = f[2]
 			if (f[3] != "") lease_host[m] = f[3]
 			if (f[4] == "1") lease_ok[m] = 1
 		}
 		while ((getline l < "'"$WORK_DIR/static_hosts"'") > 0) {
 			split(l, f, "|")
-			m = f[1]; add_mac(m)
+			m = f[1]; add_key(m)
 			if (f[2] != "" && static_ip[m] == "") static_ip[m] = f[2]
 			if (f[3] != "" && static_host[m] == "") static_host[m] = f[3]
 		}
@@ -605,7 +708,7 @@ evaluate_all() {
 			split(l, f, "|")
 			ip = f[1]; dev = f[2]; m = f[3]; st = f[4]
 			if (!in_lan(ip) && dev != lan_dev) continue
-			add_mac(m)
+			add_key(m)
 			neigh_ip[m] = ip; neigh_dev[m] = dev; neigh_st[m] = st
 			if (ip in gw_ip) gw_mac[m] = 1
 		}
@@ -613,88 +716,93 @@ evaluate_all() {
 			split(l, f, "|")
 			ip = f[1]; fl = f[2]; m = f[3]; dev = f[4]
 			if (!in_lan(ip) && dev != lan_dev) continue
-			add_mac(m)
+			add_key(m)
 			if (arp_ip[m] == "") { arp_ip[m] = ip; arp_fl[m] = fl; arp_dev[m] = dev }
 			if (ip in gw_ip) gw_mac[m] = 1
 		}
 		while ((getline l < "'"$WORK_DIR/devices_cfg"'") > 0) {
 			split(l, f, "|")
-			m = f[2]; add_mac(m)
-			cfg_name[m] = f[3]; cfg_ovr[m] = f[4]
+			k = f[2]; add_key(k)
+			cfg_mac[k] = f[3]; cfg_ip[k] = f[4]; cfg_name[k] = f[5]; cfg_ovr[k] = f[6]
+			if (f[7] == "1") cfg_manual[k] = 1
 		}
 		while ((getline l < "'"$WORK_DIR/rules_cfg"'") > 0) {
 			split(l, f, "|")
-			m = f[2]; add_mac(m)
-			rc[m]++
+			k = f[2]; add_key(k)
+			rc[k]++
 			r_en = f[3]+0; r_md = f[4]; r_dy = f[5]; r_st = f[6]; r_sp = f[7]; r_hs = f[9]
-			if (r_hs != "" && rule_host[m] == "") rule_host[m] = r_hs
+			if (r_hs != "" && rule_host[k] == "") rule_host[k] = r_hs
 			if (r_en == 1) {
-				if (r_md == "allow") has_allow[m] = 1
+				if (r_md == "allow") has_allow[k] = 1
 				if (win_act(r_dy, r_st, r_sp)) {
-					if (r_md == "block") blk_hit[m] = 1
-					if (r_md == "allow") allow_hit[m] = 1
+					if (r_md == "block") blk_hit[k] = 1
+					if (r_md == "allow") allow_hit[k] = 1
 				}
 			}
 			tag = (r_md == "allow" ? "允许" : "断网")
 			if (r_en == 0) tag = tag "(停用)"
 			item = days_zh(r_dy) " " r_st "-" r_sp " " tag
-			if (r_cnt_sum[m] < 3) {
-				r_sum[m] = r_sum[m] (r_sum[m] == "" ? "" : "; ") item
-				r_cnt_sum[m]++
-			} else if (r_cnt_sum[m] == 3) {
-				r_sum[m] = r_sum[m] "..."
-				r_cnt_sum[m]++
+			if (r_cnt_sum[k] < 3) {
+				r_sum[k] = r_sum[k] (r_sum[k] == "" ? "" : "; ") item
+				r_cnt_sum[k]++
+			} else if (r_cnt_sum[k] == 3) {
+				r_sum[k] = r_sum[k] "..."
+				r_cnt_sum[k]++
 			}
 		}
 
-		for (i = 1; i <= m_cnt; i++) {
-			m = macs[i]
-			ip = neigh_ip[m]
-			if (ip == "") ip = arp_ip[m]
-			if (ip == "") ip = lease_ip[m]
-			if (ip == "") ip = static_ip[m]
+		for (i = 1; i <= k_cnt; i++) {
+			k = keys[i]
+			m = cfg_mac[k]
+			if (m == "" && substr(k, 1, 3) != "ip:") m = k
+			ip = neigh_ip[k]
+			if (ip == "") ip = arp_ip[k]
+			if (ip == "") ip = lease_ip[k]
+			if (ip == "") ip = cfg_ip[k]
+			if (ip == "") ip = static_ip[k]
+			if (ip == "" && substr(k, 1, 3) == "ip:") ip = substr(k, 4)
 
 			# Protection check
 			prot = 0; prole = ""
-			if ((ip in self_ip) || (m in self_mac)) { prot = 1; prole = "self" }
-			else if ((ip in gw_ip) || (m in gw_mac)) { prot = 1; prole = "gateway" }
+			if ((ip != "" && (ip in self_ip)) || (m != "" && (m in self_mac))) { prot = 1; prole = "self" }
+			else if ((ip != "" && (ip in gw_ip)) || (m != "" && (m in gw_mac))) { prot = 1; prole = "gateway" }
 
 			# Rule evaluation
-			ovr = (cfg_ovr[m] != "" ? cfg_ovr[m] : "auto")
+			ovr = (cfg_ovr[k] != "" ? cfg_ovr[k] : "auto")
 			blocked = 0; reason = "normal"
 			if (prot == 0) {
 				if (ovr == "force_block") {
 					blocked = 1; reason = "manual_block"
 				} else if (ovr == "force_allow") {
 					blocked = 0; reason = "manual_allow"
-				} else if (blk_hit[m] == 1) {
+				} else if (blk_hit[k] == 1) {
 					blocked = 1; reason = "schedule_block"
-				} else if (has_allow[m] == 1 && allow_hit[m] != 1) {
+				} else if (has_allow[k] == 1 && allow_hit[k] != 1) {
 					blocked = 1; reason = "schedule_outside_allow"
 				}
 			}
 
 			# Online status
 			onl = 0
-			st = neigh_st[m]
+			st = neigh_st[k]
 			if (st == "REACHABLE" || st == "DELAY" || st == "PROBE" || st == "PERMANENT") {
 				onl = 1
 			} else if (st == "STALE") {
-				if ((ip in active_ip) || lease_ok[m] == 1 || blocked == 1) onl = 1
-			} else if (st == "" && arp_fl[m] != "" && arp_fl[m] != "0x0") {
-				if ((ip in active_ip) || lease_ok[m] == 1) onl = 1
-			} else if (ip in active_ip) {
+				if ((ip in active_ip) || lease_ok[k] == 1 || blocked == 1) onl = 1
+			} else if (st == "" && arp_fl[k] != "" && arp_fl[k] != "0x0") {
+				if ((ip in active_ip) || lease_ok[k] == 1) onl = 1
+			} else if (ip != "" && (ip in active_ip)) {
 				onl = 1
 			}
 			if (prot == 1 && (ip != "" || st != "")) onl = 1
 
 			# Display hostname
-			host = cfg_name[m]
-			if (host == "") host = lease_host[m]
-			if (host == "") host = static_host[m]
-			if (host == "") host = rule_host[m]
+			host = cfg_name[k]
+			if (host == "") host = lease_host[k]
+			if (host == "") host = static_host[k]
+			if (host == "") host = rule_host[k]
 
-			print m "|" ip "|" host "|" onl "|" ovr "|" blocked "|" reason "|" prot "|" prole "|" (rc[m]+0) "|" r_sum[m] "|" cfg_name[m]
+			print k "|" m "|" ip "|" host "|" onl "|" ovr "|" blocked "|" reason "|" prot "|" prole "|" (rc[k]+0) "|" r_sum[k] "|" cfg_name[k] "|" (cfg_manual[k]+0)
 		}
 	}' > "$WORK_DIR/evaluated"
 }
@@ -774,7 +882,7 @@ sync_accounting() {
 	fi
 
 	# Add counter-only rules for devices with IPv4 without flushing existing counters
-	awk -F'|' '$2 != "" { print $2 }' "$WORK_DIR/evaluated" | sort -u | while IFS= read -r ip; do
+	awk -F'|' '$3 != "" { print $3 }' "$WORK_DIR/evaluated" | sort -u | while IFS= read -r ip; do
 		valid_ipv4 "$ip" || continue
 		ipt -t mangle -C NETGUARD_ACCT_UP -s "$ip" >/dev/null 2>&1 || \
 			ipt -t mangle -A NETGUARD_ACCT_UP -s "$ip" >/dev/null 2>&1 || true
@@ -829,7 +937,7 @@ sample_traffic() {
 			}
 			while ((getline l < "'"$WORK_DIR/evaluated"'") > 0) {
 				split(l, f, "|")
-				m = f[1]; ip = f[2]
+				m = f[1]; ip = f[3]
 				ev_ip[m] = ip
 				if (!(m in db_seen)) {
 					db_seen[m] = 1
@@ -877,7 +985,7 @@ sync_firewall_blocks() {
 	fi
 
 	# Build sorted blocked list: mac|ip
-	awk -F'|' '$6 == "1" && $8 == "0" { print $1 "|" $2 }' "$WORK_DIR/evaluated" | sort -u > "$WORK_DIR/blocked_list"
+	awk -F'|' '$7 == "1" && $9 == "0" { print $2 "|" $3 }' "$WORK_DIR/evaluated" | sort -u > "$WORK_DIR/blocked_list"
 	desired_sig="$(cat "$WORK_DIR/blocked_list" 2>/dev/null)"
 	prev_sig="$(cat "$BLOCKED_SIG_FILE" 2>/dev/null || true)"
 
@@ -937,8 +1045,9 @@ sync_firewall_blocks() {
 				ipt -t mangle -A NETGUARD_PRE -p udp --sport 68 --dport 67 -j RETURN >/dev/null 2>&1 || true
 				# Drop Fake-IP range (198.18.0.0/16 & 198.19.0.0/16) before local-subnet RETURN
 				while IFS='|' read -r mac ip; do
-					[ -n "$mac" ] || continue
-					ipt -t mangle -A NETGUARD_PRE -m mac --mac-source "$mac" -d 198.18.0.0/15 -j DROP >/dev/null 2>&1 || true
+					if valid_mac "$mac"; then
+						ipt -t mangle -A NETGUARD_PRE -m mac --mac-source "$mac" -d 198.18.0.0/15 -j DROP >/dev/null 2>&1 || true
+					fi
 					if valid_ipv4 "$ip"; then
 						ipt -t mangle -A NETGUARD_PRE -s "$ip" -d 198.18.0.0/15 -j DROP >/dev/null 2>&1 || true
 					fi
@@ -951,20 +1060,21 @@ sync_firewall_blocks() {
 			fi
 
 			while IFS='|' read -r mac ip; do
-				[ -n "$mac" ] || continue
-				ipt -A NETGUARD_BLK -m mac --mac-source "$mac" -j DROP >/dev/null 2>&1 || true
+				if valid_mac "$mac"; then
+					ipt -A NETGUARD_BLK -m mac --mac-source "$mac" -j DROP >/dev/null 2>&1 || true
+					if [ "$CFG_BLOCK_PROXY" = "1" ]; then
+						ipt -t mangle -A NETGUARD_PRE -m mac --mac-source "$mac" -j DROP >/dev/null 2>&1 || true
+					fi
+					if [ "$HAS_IP6T" = "1" ]; then
+						ip6t -A NETGUARD_BLK6 -m mac --mac-source "$mac" -j DROP >/dev/null 2>&1 || true
+					fi
+				fi
 				if valid_ipv4 "$ip"; then
 					ipt -A NETGUARD_BLK -s "$ip" -j DROP >/dev/null 2>&1 || true
 					ipt -A NETGUARD_BLK -d "$ip" -j DROP >/dev/null 2>&1 || true
-				fi
-				if [ "$CFG_BLOCK_PROXY" = "1" ]; then
-					ipt -t mangle -A NETGUARD_PRE -m mac --mac-source "$mac" -j DROP >/dev/null 2>&1 || true
-					if valid_ipv4 "$ip"; then
+					if [ "$CFG_BLOCK_PROXY" = "1" ]; then
 						ipt -t mangle -A NETGUARD_PRE -s "$ip" -j DROP >/dev/null 2>&1 || true
 					fi
-				fi
-				if [ "$HAS_IP6T" = "1" ]; then
-					ip6t -A NETGUARD_BLK6 -m mac --mac-source "$mac" -j DROP >/dev/null 2>&1 || true
 				fi
 			done < "$WORK_DIR/blocked_list"
 		fi
@@ -1025,10 +1135,26 @@ do_sync() {
 		return 0
 	fi
 	discover_devices "$now"
+	reconcile_ip_only_devices
 	evaluate_all "$now"
 	sync_firewall_blocks
 	sync_accounting
 	sample_traffic "$now"
+}
+
+do_daemon_sync() {
+	local now
+	now="$(now_epoch)"
+	load_config
+	detect_lan_network
+	if [ "$CFG_ENABLED" != "1" ]; then
+		do_cleanup
+		return 0
+	fi
+	discover_devices "$now"
+	reconcile_ip_only_devices
+	evaluate_all "$now"
+	sync_firewall_blocks
 }
 
 do_reset_traffic() {
@@ -1038,7 +1164,7 @@ do_reset_traffic() {
 		: > "$TRAFFIC_DB"
 		ipt -t mangle -Z NETGUARD_ACCT_UP >/dev/null 2>&1 || true
 		ipt -t mangle -Z NETGUARD_ACCT_DN >/dev/null 2>&1 || true
-	elif valid_mac "$target" && [ -f "$TRAFFIC_DB" ]; then
+	elif [ -f "$TRAFFIC_DB" ]; then
 		awk -F'|' -v m="$target" '
 			$1 == m { print $1 "|" $2 "|0|0|" $5 "|" $6 "|" $7 "|0|0"; next }
 			{ print }
@@ -1053,6 +1179,7 @@ do_status_json() {
 	load_config
 	detect_lan_network
 	discover_devices "$now"
+	reconcile_ip_only_devices
 	evaluate_all "$now"
 	if [ "$CFG_ENABLED" = "1" ]; then
 		sync_accounting
@@ -1065,6 +1192,10 @@ do_status_json() {
 		-v now_dow="$NOW_DOW" \
 		-v enabled="$CFG_ENABLED" \
 		-v block_proxy="$CFG_BLOCK_PROXY" \
+		-v boot_delay="$CFG_BOOT_DELAY" \
+		-v sync_interval="$CFG_SYNC_INTERVAL" \
+		-v only_online="$CFG_ONLY_ONLINE" \
+		-v web_refresh="$CFG_WEB_REFRESH" \
 		-v lan_dev="$LAN_DEV" '
 	function jesc(s) {
 		gsub(/\\/, "\\\\", s)
@@ -1097,8 +1228,8 @@ do_status_json() {
 			n_dev++
 			dev_line[n_dev] = l
 			split(l, f, "|")
-			if (f[4] == "1") c_online++
-			if (f[6] == "1") c_blocked++
+			if (f[5] == "1") c_online++
+			if (f[7] == "1") c_blocked++
 		}
 
 		printf "{"
@@ -1108,6 +1239,10 @@ do_status_json() {
 		printf "\"now_dow\":%d,", now_dow + 0
 		printf "\"enabled\":%s,", (enabled == "1" ? "true" : "false")
 		printf "\"block_proxy\":%s,", (block_proxy == "1" ? "true" : "false")
+		printf "\"boot_delay\":%d,", boot_delay + 0
+		printf "\"sync_interval\":%d,", sync_interval + 0
+		printf "\"only_online\":%s,", (only_online == "1" ? "true" : "false")
+		printf "\"web_refresh\":%d,", web_refresh + 0
 		printf "\"lan_dev\":\"%s\",", jesc(lan_dev)
 		printf "\"lan_cidr\":\"%s\",", jesc(cidrs)
 		printf "\"online_count\":%d,", c_online + 0
@@ -1116,36 +1251,38 @@ do_status_json() {
 
 		for (i = 1; i <= n_dev; i++) {
 			split(dev_line[i], f, "|")
-			m = f[1]
+			k = f[1]
 			if (i > 1) printf ","
 			printf "{"
-			printf "\"mac\":\"%s\",", jesc(m)
-			printf "\"ip\":\"%s\",", jesc(f[2])
-			printf "\"hostname\":\"%s\",", jesc(f[3])
-			printf "\"custom_name\":\"%s\",", jesc(f[12])
-			printf "\"online\":%s,", (f[4] == "1" ? "true" : "false")
-			printf "\"override\":\"%s\",", jesc(f[5])
-			printf "\"blocked\":%s,", (f[6] == "1" ? "true" : "false")
-			printf "\"reason\":\"%s\",", jesc(f[7])
-			printf "\"protected\":%s,", (f[8] == "1" ? "true" : "false")
-			printf "\"protect_role\":\"%s\",", jesc(f[9])
-			printf "\"rule_count\":%d,", f[10] + 0
-			printf "\"rule_summary\":\"%s\",", jesc(f[11])
-			printf "\"tx_bytes\":%.0f,", tup[m] + 0
-			printf "\"rx_bytes\":%.0f,", tdn[m] + 0
-			printf "\"tx_rate\":%.0f,", rup[m] + 0
-			printf "\"rx_rate\":%.0f,", rdn[m] + 0
+			printf "\"key\":\"%s\",", jesc(k)
+			printf "\"mac\":\"%s\",", jesc(f[2])
+			printf "\"ip\":\"%s\",", jesc(f[3])
+			printf "\"hostname\":\"%s\",", jesc(f[4])
+			printf "\"custom_name\":\"%s\",", jesc(f[13])
+			printf "\"manual\":%s,", (f[14] == "1" ? "true" : "false")
+			printf "\"online\":%s,", (f[5] == "1" ? "true" : "false")
+			printf "\"override\":\"%s\",", jesc(f[6])
+			printf "\"blocked\":%s,", (f[7] == "1" ? "true" : "false")
+			printf "\"reason\":\"%s\",", jesc(f[8])
+			printf "\"protected\":%s,", (f[9] == "1" ? "true" : "false")
+			printf "\"protect_role\":\"%s\",", jesc(f[10])
+			printf "\"rule_count\":%d,", f[11] + 0
+			printf "\"rule_summary\":\"%s\",", jesc(f[12])
+			printf "\"tx_bytes\":%.0f,", tup[k] + 0
+			printf "\"rx_bytes\":%.0f,", tdn[k] + 0
+			printf "\"tx_rate\":%.0f,", rup[k] + 0
+			printf "\"rx_rate\":%.0f,", rdn[k] + 0
 			printf "\"rules\":["
-			for (j = 1; j <= rcnt[m] + 0; j++) {
+			for (j = 1; j <= rcnt[k] + 0; j++) {
 				if (j > 1) printf ","
 				printf "{"
-				printf "\"id\":\"%s\",", jesc(r_sec[m, j])
-				printf "\"enabled\":%s,", r_en[m, j]
-				printf "\"mode\":\"%s\",", jesc(r_md[m, j])
-				printf "\"days\":\"%s\",", jesc(r_dy[m, j])
-				printf "\"start\":\"%s\",", jesc(r_st[m, j])
-				printf "\"stop\":\"%s\",", jesc(r_sp[m, j])
-				printf "\"note\":\"%s\"", jesc(r_nt[m, j])
+				printf "\"id\":\"%s\",", jesc(r_sec[k, j])
+				printf "\"enabled\":%s,", r_en[k, j]
+				printf "\"mode\":\"%s\",", jesc(r_md[k, j])
+				printf "\"days\":\"%s\",", jesc(r_dy[k, j])
+				printf "\"start\":\"%s\",", jesc(r_st[k, j])
+				printf "\"stop\":\"%s\",", jesc(r_sp[k, j])
+				printf "\"note\":\"%s\"", jesc(r_nt[k, j])
 				printf "}"
 			}
 			printf "]"
@@ -1155,24 +1292,93 @@ do_status_json() {
 	}'
 }
 
+calc_next_sleep() {
+	local now="$1" dow hh mm ss now_sod
+	set -- $(get_time_fields "$now")
+	dow="$1"
+	hh="${2#0}"; [ -n "$hh" ] || hh=0
+	mm="${3#0}"; [ -n "$mm" ] || mm=0
+	ss=$((now % 60))
+	now_sod=$(( (hh * 60 + mm) * 60 + ss ))
+
+	awk -F'|' -v now_sod="$now_sod" -v max_int="${CFG_SYNC_INTERVAL:-3600}" '
+	function hhmm_sec(s,   a) { split(s, a, ":"); return ((a[1]+0)*60 + (a[2]+0)) * 60 }
+	BEGIN {
+		best = max_int + 0
+		if (best < 60) best = 60
+		# Wake at midnight if earlier than max_int so day rollovers are evaluated accurately
+		dt_mid = 86400 - now_sod + 1
+		if (dt_mid >= 2 && dt_mid < best) best = dt_mid
+	}
+	$3 == "1" {
+		s = hhmm_sec($6)
+		e = hhmm_sec($7)
+		cands[1] = s
+		cands[2] = e
+		cands[3] = 86400 + s
+		cands[4] = 86400 + e
+		for (i = 1; i <= 4; i++) {
+			dt = cands[i] - now_sod
+			if (dt > 0 && (dt + 1) < best) best = dt + 1
+		}
+	}
+	END {
+		if (best < 2) best = 2
+		print int(best)
+	}' "$WORK_DIR/rules_cfg"
+}
+
+SLEEP_PID=""
+handle_wake() {
+	if [ -n "$SLEEP_PID" ]; then
+		kill "$SLEEP_PID" 2>/dev/null || true
+	fi
+}
+
 do_daemon() {
-	local sec sleep_s
+	local now sleep_s up_sec delay_s
+	mkdir -p "$STATE_DIR" 2>/dev/null || true
+	printf '%s\n' "$$" > "$DAEMON_PID_FILE"
+	trap 'handle_wake' HUP USR1
+	trap 'handle_wake; rm -f "$DAEMON_PID_FILE"; exit 0' INT TERM
+
 	log_msg "netguard daemon started"
+
+	# Stagger boot CPU peak when router just started
+	if [ -r "$UPTIME_FILE" ] && [ ! -f "$STATE_DIR/boot_delayed" ]; then
+		up_sec="$(awk '{ printf "%d", $1 }' "$UPTIME_FILE" 2>/dev/null || echo 9999)"
+		if [ "${up_sec:-9999}" -lt 180 ]; then
+			delay_s="$("$UCI_BIN" -q get netguard.global.boot_delay 2>/dev/null)"
+			case "$delay_s" in
+				""|*[!0-9]*) delay_s=60 ;;
+			esac
+			[ "$delay_s" -gt 600 ] && delay_s=600
+			: > "$STATE_DIR/boot_delayed"
+			if [ "$delay_s" -gt 0 ]; then
+				log_msg "boot uptime=${up_sec}s, delaying ${delay_s}s"
+				sleep "$delay_s" &
+				SLEEP_PID=$!
+				wait "$SLEEP_PID" 2>/dev/null || true
+				SLEEP_PID=""
+			fi
+		fi
+	fi
+
 	while :; do
+		sleep_s=3600
 		if acquire_lock; then
 			init_work
 			detect_iptables_flags
-			do_sync
+			do_daemon_sync
+			now="$(now_epoch)"
+			sleep_s="$(calc_next_sleep "$now")"
 			cleanup_work
 			WORK_DIR=""
 		fi
-		sec="$(date +%S 2>/dev/null || echo 0)"
-		sec="${sec#0}"
-		[ -n "$sec" ] || sec=0
-		sleep_s=$((61 - sec))
-		[ "$sleep_s" -lt 2 ] && sleep_s=2
-		[ "$sleep_s" -gt 61 ] && sleep_s=61
-		sleep "$sleep_s"
+		sleep "$sleep_s" &
+		SLEEP_PID=$!
+		wait "$SLEEP_PID" 2>/dev/null || true
+		SLEEP_PID=""
 	done
 }
 
@@ -1193,6 +1399,17 @@ case "$cmd" in
 		detect_iptables_flags
 		do_status_json
 		;;
+	next_sleep)
+		acquire_lock || exit 1
+		init_work
+		load_config
+		calc_next_sleep "$(now_epoch)"
+		;;
+	resolve_mac)
+		acquire_lock || exit 1
+		init_work
+		do_resolve_mac "${2:-}"
+		;;
 	reset_traffic)
 		acquire_lock || exit 1
 		init_work
@@ -1206,7 +1423,7 @@ case "$cmd" in
 		do_cleanup
 		;;
 	*)
-		echo "Usage: $0 {sync|status_json|reset_traffic [mac|all]|cleanup|daemon}" >&2
+		echo "Usage: $0 {sync|status_json|next_sleep|resolve_mac <ip>|reset_traffic [key|all]|cleanup|daemon}" >&2
 		exit 1
 		;;
 esac

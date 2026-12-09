@@ -12,7 +12,7 @@ PKG_DIR = os.path.join(ROOT_DIR, "luci-app-netguard")
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
 
 PKG_NAME = "luci-app-netguard"
-PKG_VERSION = "1.0.0"
+PKG_VERSION = "1.1.0"
 IPK_NAME = f"{PKG_NAME}_{PKG_VERSION}_all.ipk"
 
 EXEC_REL_PATHS = {
@@ -171,6 +171,9 @@ def build_control_tar_gz(installed_size: int) -> bytes:
 def main():
     normalize_lf()
     os.makedirs(DIST_DIR, exist_ok=True)
+    for fn in os.listdir(DIST_DIR):
+        if fn.endswith(".ipk"):
+            os.remove(os.path.join(DIST_DIR, fn))
 
     data_tgz, installed_size = build_data_tar_gz()
     control_tgz = build_control_tar_gz(installed_size)
